@@ -401,6 +401,39 @@ impl DecompressionBudget {
         }
     }
 
+    /// Read a stream after loading, charging its decoded bytes to this same budget.
+    /// Both the caller's per-stream maximum and the shared remaining allowance apply.
+    pub fn decode_stream(&self, stream: &Stream, max_output: usize) -> Result<Vec<u8>> {
+        self.decode(Some(max_output), |limit| {
+            let bytes = stream.get_plain_content_with_limit(limit)?;
+            let size = bytes.len();
+            Ok((bytes, size))
+        })
+    }
+
+    fn decode<T>(&self, max_output: Option<usize>, decode: impl FnOnce(usize) -> Result<(T, usize)>) -> Result<T> {
+        let mut allowance = self.remaining.lock().unwrap();
+        let remaining = allowance.ok_or_else(|| self.limit_error())?;
+        let limit = max_output.map_or(remaining, |limit| limit.min(remaining));
+        match decode(limit) {
+            Ok((decoded, size)) => {
+                *allowance = remaining.checked_sub(size);
+                allowance.ok_or_else(|| self.limit_error())?;
+                Ok(decoded)
+            }
+            Err(Error::Decompress(DecompressError::MemoryLimitExceeded { .. })) if limit == remaining => {
+                *allowance = None;
+                Err(self.limit_error())
+            }
+            Err(error) => {
+                // Decoders cannot report progress on error. Charge their allowance
+                // so retrying a failed load cannot repeat work for free.
+                *allowance = Some(remaining - limit);
+                Err(error)
+            }
+        }
+    }
+
     fn limit_error(&self) -> Error {
         DecompressError::MemoryLimitExceeded { limit: self.limit }.into()
     }
@@ -584,28 +617,7 @@ impl<'a> Reader<'a> {
         let Some(budget) = &self.decompression_budget else {
             return decode(self.max_decompressed_size).map(|(decoded, _)| decoded);
         };
-        let mut allowance = budget.remaining.lock().unwrap();
-        let remaining = allowance.ok_or_else(|| budget.limit_error())?;
-        let limit = self
-            .max_decompressed_size
-            .map_or(remaining, |limit| limit.min(remaining));
-        match decode(Some(limit)) {
-            Ok((decoded, size)) => {
-                *allowance = remaining.checked_sub(size);
-                allowance.ok_or_else(|| budget.limit_error())?;
-                Ok(decoded)
-            }
-            Err(Error::Decompress(DecompressError::MemoryLimitExceeded { .. })) if limit == remaining => {
-                *allowance = None;
-                Err(budget.limit_error())
-            }
-            Err(error) => {
-                // Decoders cannot report progress on error. Charge their allowance
-                // so retrying a failed load cannot repeat work for free.
-                *allowance = Some(remaining - limit);
-                Err(error)
-            }
-        }
+        budget.decode(self.max_decompressed_size, |limit| decode(Some(limit)))
     }
 
     fn check_decompression_budget(&self) -> Result<()> {

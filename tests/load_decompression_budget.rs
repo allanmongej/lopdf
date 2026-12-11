@@ -63,3 +63,16 @@ fn decoded_streams_share_the_load_budget() {
         ));
     }
 }
+
+#[test]
+fn explicit_reads_charge_the_same_budget() {
+    let stream = lopdf::Stream::new(dictionary! {}, b"abc".to_vec());
+    let budget = DecompressionBudget::new(5);
+    assert_eq!(budget.clone().decode_stream(&stream, 4).unwrap(), b"abc");
+    assert!(matches!(
+        budget.decode_stream(&stream, 4),
+        Err(Error::Decompress(DecompressError::MemoryLimitExceeded { limit: 5 }))
+    ));
+    assert!(budget.decode_stream(&stream, 3).is_err());
+    assert!(DecompressionBudget::new(8).decode_stream(&stream, 2).is_err());
+}
